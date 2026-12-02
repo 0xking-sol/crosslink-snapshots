@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Restore a Crosslink feature-net node (zebrad v15) from a chain snapshot instead of syncing from genesis.
+# Restore a Crosslink feature-net node from a chain snapshot instead of syncing from genesis.
 set -euo pipefail
 
 usage() {
@@ -7,7 +7,8 @@ usage() {
 usage: bash restore.sh [--cache-dir DIR] [--file SNAPSHOT.tar.zst] [--yes] [--new] [--force]
 
   --cache-dir  the [state] cache_dir from your zebrad.toml (the folder that contains
-               crosslink_featurenet_20260929_staking3d). Default is zebrad's own default:
+               crosslink_featurenet_20261001, or crosslink_featurenet_20260929_staking3d
+               before v20's migrate-seed renamed it). Default is zebrad's own default:
                ~/.cache/zebra on Linux, ~/Library/Caches/zebra on macOS.
   --file       use a snapshot you already downloaded (its .sha256 file has to be next to it).
   --yes        don't ask before replacing the chain data.
@@ -17,13 +18,16 @@ usage: bash restore.sh [--cache-dir DIR] [--file SNAPSHOT.tar.zst] [--yes] [--ne
 
 Stop your node first. Your current chain data is moved aside (state.bak-<time>), not deleted.
 secret.seed (your node identity) is never touched.
+On v20: if your node still has the old folder, run zebrad migrate-seed after restoring, as the v20
+release notes say (it renames the folder and moves the seed).
 EOF
 }
 
 REPO=0xking-sol/crosslink-snapshots
 ASSET=crosslink-v15-state.tar.zst
 INFO=crosslink-v15-state.json
-NET=crosslink_featurenet_20260929_staking3d
+NET=crosslink_featurenet_20261001                 # v20 and later
+OLD_NET=crosslink_featurenet_20260929_staking3d   # v19, and v20 before migrate-seed renames it
 DBV=v31
 DBDIR=state/$DBV/unknowntestnet
 
@@ -52,11 +56,19 @@ if [ -z "$CACHE" ]; then
 fi
 case "$CACHE" in /*) ;; *) CACHE=$(pwd)/$CACHE ;; esac
 CACHE=${CACHE%/}
-[ "$(basename "$CACHE")" != "$NET" ] || die "pass the folder that contains $NET, not $NET itself: --cache-dir $(dirname "$CACHE")"
+case "$(basename "$CACHE")" in "$NET"|"$OLD_NET") die "pass the folder that contains $(basename "$CACHE"), not that folder itself: --cache-dir $(dirname "$CACHE")" ;; esac
 if [ "$EXPLICIT" = 1 ]; then
     [ -d "$CACHE" ] || die "no such folder: $CACHE (use the cache_dir from your zebrad.toml)"
 fi
-TARGET=$CACHE/$NET
+# Restore into the folder your node uses now: the old name until v20's migrate-seed renames it, else the new one.
+has_data() { [ -d "$1/state" ] || [ -e "$1/secret.seed" ]; }
+if has_data "$CACHE/$NET" && has_data "$CACHE/$OLD_NET"; then
+    die "both $CACHE/$NET and $CACHE/$OLD_NET hold node data. zebrad v20 refuses that too: move one aside first"
+elif has_data "$CACHE/$OLD_NET"; then
+    TARGET=$CACHE/$OLD_NET
+else
+    TARGET=$CACHE/$NET
+fi
 
 # Under sudo the default folder is root's, not the node's. And if the node's files belong to someone else, root
 # would leave them files the node can't write.
@@ -98,7 +110,7 @@ if [ -d "$TARGET/state" ]; then
         die "your node uses state/$other, this snapshot is for zebrad v15 (state/$DBV). Use --force to restore anyway"
     fi
 fi
-if [ ! -e "$TARGET/secret.seed" ] && [ ! -d "$TARGET/state" ] && [ "$NEW" != 1 ]; then
+if ! has_data "$TARGET" && [ "$NEW" != 1 ]; then
     die "no node data in $TARGET. Pass your node's --cache-dir, or add --new if this node has never run yet"
 fi
 
@@ -176,12 +188,15 @@ cleanup() { rm -f "$LIST" "$LIST.v"; [ -z "$STAGING" ] || rm -rf "$STAGING"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 zstd -dc "$FILE" | tar -tf - > "$LIST" || die "can't read the archive"
-rc=0; grep -v -E "^$NET/(state|non_finalized_state)(/[A-Za-z0-9._-]+)*/?\$" "$LIST" > /dev/null || rc=$?
+# Snapshots made before v20 hold the old folder name, later ones the new one: either is fine.
+ANET=$(head -1 "$LIST" | cut -d/ -f1)
+[ "$ANET" = "$NET" ] || [ "$ANET" = "$OLD_NET" ] || die "unexpected folder in the archive: $ANET"
+rc=0; grep -v -E "^$ANET/(state|non_finalized_state)(/[A-Za-z0-9._-]+)*/?\$" "$LIST" > /dev/null || rc=$?
 [ "$rc" = 1 ] || die "unexpected path in the archive"
 rc=0; grep -E '(^|/)\.\.(/|$)' "$LIST" > /dev/null || rc=$?
 [ "$rc" = 1 ] || die "archive has '..' paths"
-grep -q "^$NET/$DBDIR/CURRENT\$" "$LIST" || die "archive has no state/$DBV database"
-grep -q "^$NET/non_finalized_state/" "$LIST" || die "archive has no non_finalized_state folder"
+grep -q "^$ANET/$DBDIR/CURRENT\$" "$LIST" || die "archive has no state/$DBV database"
+grep -q "^$ANET/non_finalized_state/" "$LIST" || die "archive has no non_finalized_state folder"
 zstd -dc "$FILE" | tar -tvf - > "$LIST.v" || die "can't read the archive"
 rc=0; grep -v -E '^[-d]' "$LIST.v" > /dev/null || rc=$?
 [ "$rc" = 1 ] || die "archive has links or special files"
@@ -207,7 +222,7 @@ STAGING=$TARGET/.restore-$STAMP
 mkdir -p "$STAGING"
 say "unpacking"
 zstd -dc "$FILE" | tar -xf - --no-same-owner -C "$STAGING" || die "unpack failed, nothing changed"
-[ -f "$STAGING/$NET/$DBDIR/CURRENT" ] && [ -f "$STAGING/$NET/$DBDIR/version" ] || die "unpack incomplete, nothing changed"
+[ -f "$STAGING/$ANET/$DBDIR/CURRENT" ] && [ -f "$STAGING/$ANET/$DBDIR/version" ] || die "unpack incomplete, nothing changed"
 node_check   # again: the download and the question can take a while
 
 moved="" placed=""
@@ -228,7 +243,7 @@ for d in state non_finalized_state; do
     fi
 done
 for d in state non_finalized_state; do
-    mv "$STAGING/$NET/$d" "$TARGET/$d" || die "couldn't move the new $d in: $(rollback)"
+    mv "$STAGING/$ANET/$d" "$TARGET/$d" || die "couldn't move the new $d in: $(rollback)"
     placed="$placed $d"
 done
 case "$FILE" in "$WORK"/*) rm -rf "$WORK" ;; esac
